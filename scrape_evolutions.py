@@ -54,7 +54,10 @@ CREATE TABLE IF NOT EXISTS evolutions (
     active INTEGER DEFAULT 1,      -- 0 si l'evolution a expire (plus dans la liste active de fut.gg) ;
                                     -- on garde la ligne (au lieu de la supprimer) pour ne pas casser
                                     -- l'historique used_evolutions qui y fait reference.
-    url TEXT
+    url TEXT,
+    last_seen_at TEXT              -- date UTC (AAAA-MM-JJTHH:MM:SSZ) de la derniere fois ou le scraper
+                                    -- a retrouve l'evolution sur fut.gg ; NULL si jamais revue depuis
+                                    -- l'ajout de la colonne
 );
 
 CREATE TABLE IF NOT EXISTS used_evolutions (
@@ -71,6 +74,55 @@ CREATE TABLE IF NOT EXISTS used_evolutions (
 """
 
 STAT_LINE_RE = re.compile(r"^([+-])\s*(\d+)\s+(.+)$")
+
+# Garde-fou « tout expire » : si le scraper retrouve moins de ce ratio des evolutions
+# actives en base, on refuse d'expirer les autres (probable changement de mise en
+# page de fut.gg ou panne partielle, pas une vraie vague d'expirations).
+MIN_FOUND_RATIO = 0.5
+
+
+class ExpirationGuardError(RuntimeError):
+    """Le nombre d'evolutions retrouvees est trop bas pour expirer les autres."""
+
+
+def check_expiration_safe(previously_active: int, found: int) -> None:
+    """Leve ExpirationGuardError si expirer les evolutions non retrouvees est suspect."""
+    if found == 0:
+        raise ExpirationGuardError(
+            f"aucune evolution retrouvee sur fut.gg ({previously_active} actives en base) : "
+            "mise en page modifiee ou site indisponible ? Aucune evolution n'a ete expiree."
+        )
+    if found < previously_active * MIN_FOUND_RATIO:
+        raise ExpirationGuardError(
+            f"chute anormale : {found} evolutions retrouvees pour {previously_active} actives "
+            f"en base (seuil : au moins {MIN_FOUND_RATIO:.0%} des actives). "
+            "Aucune evolution n'a ete expiree."
+        )
+
+
+def ensure_last_seen_column(conn: sqlite3.Connection) -> None:
+    """Ajoute evolutions.last_seen_at aux bases anterieures (idempotent)."""
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(evolutions)")}
+    if existing and "last_seen_at" not in existing:
+        conn.execute("ALTER TABLE evolutions ADD COLUMN last_seen_at TEXT")
+    conn.commit()
+
+
+def expire_missing(conn: sqlite3.Connection, found_ids: list[int], previously_active: int) -> list[tuple]:
+    """Passe a active=0 les evolutions actives non retrouvees, apres le garde-fou.
+
+    Ne touche a rien (et leve ExpirationGuardError) si le garde-fou refuse.
+    Retourne les (id, name) expirees.
+    """
+    check_expiration_safe(previously_active, len(set(found_ids)))
+    marks = ",".join("?" * len(set(found_ids)))
+    params = list(set(found_ids))
+    expired = conn.execute(
+        f"SELECT id, name FROM evolutions WHERE active = 1 AND id NOT IN ({marks})", params
+    ).fetchall()
+    conn.execute(f"UPDATE evolutions SET active = 0 WHERE id NOT IN ({marks})", params)
+    conn.commit()
+    return expired
 
 
 def get_soup(url: str, session: requests.Session) -> BeautifulSoup:
@@ -390,7 +442,11 @@ def discover_objective_evolutions(
             if current_ids is not None and evo_id not in current_ids:
                 url = f"{BASE}/evolutions/{evo_id}-{evo_slug}/"
                 if evolution_is_live(url, session):
-                    conn.execute("UPDATE evolutions SET active = 1 WHERE id = ?", (evo_id,))
+                    conn.execute(
+                        "UPDATE evolutions SET active = 1, "
+                        "last_seen_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?",
+                        (evo_id,),
+                    )
                     conn.commit()
                     new_ids.append(evo_id)
                     print(f"  = {evo_slug} (id={evo_id}) toujours active [source: objectif]")
@@ -448,11 +504,12 @@ def upsert_evolution(conn: sqlite3.Connection, e: dict) -> None:
         INSERT INTO evolutions (id, slug, name, description, requirements_text,
                                  requirements_json, upgrades_text, upgrades_json, levels_json,
                                  end_time, coin_cost, point_cost, granted_playstyles,
-                                 repeatability_count, active, url)
+                                 repeatability_count, active, url, last_seen_at)
         VALUES (:id, :slug, :name, :description, :requirements_text,
                 :requirements_json, :upgrades_text, :upgrades_json, :levels_json,
                 :end_time, :coin_cost, :point_cost, :granted_playstyles,
-                :repeatability_count, :active, :url)
+                :repeatability_count, :active, :url,
+                strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
         ON CONFLICT(id) DO UPDATE SET
             name=excluded.name, description=excluded.description,
             requirements_text=excluded.requirements_text,
@@ -466,7 +523,8 @@ def upsert_evolution(conn: sqlite3.Connection, e: dict) -> None:
             granted_playstyles=excluded.granted_playstyles,
             repeatability_count=excluded.repeatability_count,
             active=excluded.active,
-            url=excluded.url
+            url=excluded.url,
+            last_seen_at=excluded.last_seen_at
         """,
         e,
     )
@@ -512,17 +570,26 @@ def main() -> None:
     conn = sqlite3.connect(args.out)
     conn.executescript(SCHEMA)
     ensure_level_columns(conn)
+    ensure_last_seen_column(conn)
 
     session = requests.Session()
     cards = list_evolution_cards(session)
     print(f"{len(cards)} evolutions actives trouvees")
 
-    # On marque tout inactif d'abord : seules celles retrouvees ci-dessous
-    # repasseront a active=1. Celles qui ont expire (retirees de fut.gg,
-    # ex: remplacees par une nouvelle evolution) restent en base pour ne pas
-    # casser l'historique used_evolutions, mais disparaissent des rapports.
-    conn.execute("UPDATE evolutions SET active = 0")
+    previously_active = conn.execute("SELECT COUNT(*) FROM evolutions WHERE active = 1").fetchone()[0]
+    if not cards:
+        # liste vide : inutile de continuer (decouverte via objectifs, requetes) avant d'echouer
+        try:
+            check_expiration_safe(previously_active, 0)
+        except ExpirationGuardError as exc:
+            conn.close()
+            print(f"ERREUR : {exc}", file=sys.stderr)
+            sys.exit(1)
 
+    # Les evolutions retrouvees sont (re)marquees actives par l'upsert ; celles qui
+    # ne le sont pas sont expirees a la fin (expire_missing), une fois le garde-fou
+    # passe. Elles restent en base pour ne pas casser l'historique used_evolutions,
+    # mais disparaissent des rapports.
     current_ids = []
     for i, card in enumerate(cards, start=1):
         try:
@@ -542,12 +609,13 @@ def main() -> None:
         known_ids = {row[0] for row in conn.execute("SELECT id FROM evolutions")}
         current_ids.extend(discover_objective_evolutions(conn, session, known_ids, set(current_ids)))
 
-    expired = conn.execute(
-        "SELECT id, name FROM evolutions WHERE active = 0 AND id NOT IN ({})".format(
-            ",".join("?" * len(current_ids))
-        ),
-        current_ids,
-    ).fetchall() if current_ids else []
+    try:
+        expired = expire_missing(conn, current_ids, previously_active)
+    except ExpirationGuardError as exc:
+        conn.rollback()
+        conn.close()
+        print(f"ERREUR : {exc}", file=sys.stderr)
+        sys.exit(1)
     for eid, ename in expired:
         print(f"  (expiree, retiree des rapports : {ename} id={eid})")
 
