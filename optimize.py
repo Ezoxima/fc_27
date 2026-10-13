@@ -61,9 +61,8 @@ def find_player(conn: sqlite3.Connection, row: dict) -> dict | None:
 def player_matches_requirements(player: dict, req: dict) -> bool:
     if "overall_max" in req and player["overall"] > req["overall_max"]:
         return False
-    if "position_in" in req:
-        if player["position"] not in req["position_in"]:
-            return False
+    if "position_in" in req and player["position"] not in req["position_in"]:
+        return False
     if "position_excluded" in req and player["position"] in req["position_excluded"]:
         return False
     if "pace_max" in req and (player["pace"] or 0) > req["pace_max"]:

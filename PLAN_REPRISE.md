@@ -261,8 +261,9 @@ Dépend de D1, D2, D3.
   - Il ne contient rien d'unique : scripts identiques ou plus anciens, base du 28/09 sans usages, 6 `rapport_evolutions_v*.xlsx`, logs, 3 verrous `~$*.xlsx`.
 - [x] 🟡 **6.3 Racine** : supprimer `__pycache__/` et `.ruff_cache/` (régénérés automatiquement).
 - [x] 🟡 **6.4 `PLAN_record_server.md`** → déplacer dans `docs/archive/` (terminé ; numéros de ligne périmés).
-- [ ] 🟡 **6.5 `my_club_example.csv`** : à garder seulement si `optimize.py` est conservé.
-- [ ] 🟡 **6.6 Style** : `ruff check --fix .` (2 remarques).
+- [x] 🟡 **6.5 `my_club_example.csv`** : à garder seulement si `optimize.py` est conservé.
+  - gardés (décision du 13/10) : optimize.py et my_club_example.csv conservés tant que le remplaçant de la ligne 292 n'existe pas.
+- [x] 🟡 **6.6 Style** : `ruff check --fix .` (2 remarques).
 
 ### Phase 7 — Documentation
 
