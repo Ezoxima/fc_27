@@ -54,8 +54,11 @@ python scrape_player_details.py --db fut27.db
 `scrape_evolutions.py` a un **garde-fou** : si fut.gg ne renvoie aucune
 évolution, ou si le nombre d'évolutions actives chute sous 50 % de celui déjà
 en base, rien n'est marqué expiré et le script s'arrête en erreur (probable
-changement de mise en page du site). Il fait une pause entre les requêtes ;
-ne le lance pas en boucle.
+changement de mise en page du site). Si la chute est réelle (fin de promotion
+qui expire plus de la moitié des évolutions actives), relance avec
+`--force-expire` : la chute sous 50 % est alors acceptée et un message indique
+combien d'évolutions expirent. « Aucune évolution trouvée » reste refusé même
+avec l'option. Il fait une pause entre les requêtes ; ne le lance pas en boucle.
 
 ### Import de ton club (GG Club)
 
@@ -242,6 +245,10 @@ python record_server.py                              # puis http://localhost:876
   identiques lors de la dernière validation du 05/10 ; la 6e, Carlos Espí,
   dépend de l'évolution 2494, introuvable sur fut.gg). Les poids exacts d'EA ne
   sont pas publics : un écart d'1 point reste possible.
+- **Garde-fou « tout expire »** (`scrape_evolutions.py`) : une vraie fin de
+  promotion qui expire plus de la moitié des évolutions actives est d'abord
+  refusée ; il faut relancer avec `--force-expire` après avoir vérifié que la
+  liste de fut.gg n'est pas simplement cassée.
 - **Données communautaires** : elles viennent de fut.gg, pas d'EA : fiables en
   pratique, mais pas garanties, et le format peut changer sans préavis.
   `repeatability_count` (usages autorisés) vient d'un champ interne du site

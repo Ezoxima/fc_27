@@ -243,7 +243,7 @@ Dépend de D1, D2, D3.
 - [ ] 🟠 **5.1 `scrape_players.py:93-97`** : l'`ON CONFLICT` ne met à jour ni stats, ni postes, ni club.
   - Conséquence : les cartes dynamiques restent périmées, et `scrape_player_details.py` ne re-scrape jamais une carte déjà traitée.
   - Correctif : mettre à jour toutes les colonnes variables. Ajouter `players.scraped_at` et une option `--refresh-details` (re-scrape des sous-stats si la carte a changé).
-- [ ] 🟠 **5.2 `scrape_evolutions.py:442`** passe tout à `active=0` avant de réactiver ce qui est trouvé.
+- [x] 🟠 **5.2 `scrape_evolutions.py:442`** passe tout à `active=0` avant de réactiver ce qui est trouvé. (fait le 14/10/2026, commit ee1b0d4)
   - Correctif : si 0 évolution trouvée (ou chute anormale), annuler la transaction et afficher une erreur.
   - Ajouter `evolutions.last_seen_at` pour dater la fraîcheur.
 - [ ] 🟡 **5.3 `fetch_my_evolutions.py:217`** : la déduplication par `(evolution_id, ea_id)` crée des doublons si une ligne manuelle n'a pas d'`ea_id`. Ajouter un repli sur le nom du joueur.

@@ -58,7 +58,7 @@ def run_main(monkeypatch, tmp_path):
     """Lance main() sur une base temporaire avec une liste de cartes simulee."""
     db = tmp_path / "test.db"
 
-    def run(cards_ids, *, detail_fails=()):
+    def run(cards_ids, *, detail_fails=(), extra_args=()):
         cards = [
             {"id": i, "slug": f"evo-{i}", "name": f"Evo {i}", "url": f"u{i}",
              "coin_cost": 0, "point_cost": 0, "req_container": None, "upg_container": None}
@@ -85,7 +85,8 @@ def run_main(monkeypatch, tmp_path):
         monkeypatch.setattr(se, "scrape_detail_page_extras", fake_extras)
         monkeypatch.setattr(se, "build_record", fake_build_record)
         monkeypatch.setattr(se.time, "sleep", lambda s: None)
-        monkeypatch.setattr(sys, "argv", ["scrape_evolutions.py", "--out", str(db), "--skip-objectives"])
+        argv = ["scrape_evolutions.py", "--out", str(db), "--skip-objectives", *extra_args]
+        monkeypatch.setattr(sys, "argv", argv)
         se.main()
 
     run.db = db
@@ -125,6 +126,25 @@ def test_guard_message_cite_les_chiffres_et_le_seuil():
         se.check_expiration_safe(previously_active=10, found=2)
     msg = str(exc.value)
     assert "2" in msg and "10" in msg and "50%" in msg
+
+
+def test_guard_message_de_chute_mentionne_l_option():
+    with pytest.raises(se.ExpirationGuardError, match="--force-expire"):
+        se.check_expiration_safe(previously_active=10, found=2)
+
+
+def test_guard_force_accepte_la_chute_et_le_signale():
+    assert se.check_expiration_safe(previously_active=10, found=2, force=True) is True
+
+
+def test_guard_force_sans_chute_ne_signale_rien():
+    assert se.check_expiration_safe(previously_active=10, found=9, force=True) is False
+    assert se.check_expiration_safe(previously_active=10, found=9) is False
+
+
+def test_guard_force_refuse_toujours_zero_trouvee():
+    with pytest.raises(se.ExpirationGuardError, match="aucune evolution"):
+        se.check_expiration_safe(previously_active=5, found=0, force=True)
 
 
 # --- migration -------------------------------------------------------------
@@ -181,6 +201,51 @@ def test_main_chute_anormale_ne_desactive_rien(run_main, capsys):
     assert exc.value.code != 0
     assert active_map(run_main.db) == {1: 1, 2: 1, 3: 1, 4: 1}
     assert "chute" in capsys.readouterr().err
+
+
+def test_main_chute_anormale_refus_mentionne_l_option(run_main, capsys):
+    make_db(run_main.db, active_ids=[1, 2, 3, 4])
+    with pytest.raises(SystemExit):
+        run_main([1])
+    assert "--force-expire" in capsys.readouterr().err
+
+
+def test_main_force_expire_applique_la_chute(run_main, capsys):
+    make_db(run_main.db, active_ids=[1, 2, 3, 4], inactive_ids=[9])
+
+    run_main([1], extra_args=["--force-expire"])  # 1 trouvee sur 4 actives
+
+    assert active_map(run_main.db) == {1: 1, 2: 0, 3: 0, 4: 0, 9: 0}
+    out = capsys.readouterr().out
+    assert "garde-fou contourne" in out
+    assert "3 evolutions expirees" in out
+
+
+def test_main_force_expire_sans_chute_ne_parle_pas_de_contournement(run_main, capsys):
+    make_db(run_main.db, active_ids=[1, 2, 3, 4])
+
+    run_main([1, 2, 3], extra_args=["--force-expire"])  # 4 disparue : cas normal
+
+    assert active_map(run_main.db) == {1: 1, 2: 1, 3: 1, 4: 0}
+    assert "contourne" not in capsys.readouterr().out
+
+
+def test_main_force_expire_zero_trouvee_reste_refuse(run_main, capsys):
+    make_db(run_main.db, active_ids=[1, 2, 3], inactive_ids=[9])
+
+    with pytest.raises(SystemExit) as exc:
+        run_main([], extra_args=["--force-expire"])
+
+    assert exc.value.code != 0
+    assert active_map(run_main.db) == {1: 1, 2: 1, 3: 1, 9: 0}
+    assert "aucune evolution" in capsys.readouterr().err
+
+
+def test_main_force_expire_toutes_pages_detail_en_echec_reste_refuse(run_main):
+    make_db(run_main.db, active_ids=[1, 2])
+    with pytest.raises(SystemExit):
+        run_main([1, 2], detail_fails={1, 2}, extra_args=["--force-expire"])
+    assert active_map(run_main.db) == {1: 1, 2: 1}
 
 
 def test_main_cas_normal_expire_les_disparues(run_main):

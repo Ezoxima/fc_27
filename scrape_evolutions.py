@@ -8,7 +8,7 @@ https://www.fut.gg/evolutions/ et complète, pour chaque évolution
 détectée, les détails via sa page dédiée /evolutions/<id>-<slug>/.
 
 Usage:
-    python scrape_evolutions.py [--out fut27.db]
+    python scrape_evolutions.py [--out fut27.db] [--skip-objectives] [--force-expire]
 """
 import argparse
 import json
@@ -85,19 +85,34 @@ class ExpirationGuardError(RuntimeError):
     """Le nombre d'evolutions retrouvees est trop bas pour expirer les autres."""
 
 
-def check_expiration_safe(previously_active: int, found: int) -> None:
-    """Leve ExpirationGuardError si expirer les evolutions non retrouvees est suspect."""
+def is_mass_drop(previously_active: int, found: int) -> bool:
+    """Vrai si moins de MIN_FOUND_RATIO des evolutions actives ont ete retrouvees."""
+    return found < previously_active * MIN_FOUND_RATIO
+
+
+def check_expiration_safe(previously_active: int, found: int, force: bool = False) -> bool:
+    """Leve ExpirationGuardError si expirer les evolutions non retrouvees est suspect.
+
+    force (--force-expire) leve uniquement le refus « chute sous le seuil » ; « aucune
+    evolution retrouvee » reste refuse (liste vide = probable changement de mise en page).
+    Retourne True si le garde-fou a ete contourne (chute sous le seuil acceptee de force).
+    """
     if found == 0:
         raise ExpirationGuardError(
             f"aucune evolution retrouvee sur fut.gg ({previously_active} actives en base) : "
-            "mise en page modifiee ou site indisponible ? Aucune evolution n'a ete expiree."
+            "mise en page modifiee ou site indisponible ? Aucune evolution n'a ete expiree "
+            "(refus maintenu meme avec --force-expire)."
         )
-    if found < previously_active * MIN_FOUND_RATIO:
+    if is_mass_drop(previously_active, found):
+        if force:
+            return True
         raise ExpirationGuardError(
             f"chute anormale : {found} evolutions retrouvees pour {previously_active} actives "
             f"en base (seuil : au moins {MIN_FOUND_RATIO:.0%} des actives). "
-            "Aucune evolution n'a ete expiree."
+            "Aucune evolution n'a ete expiree. Si ces expirations sont reelles "
+            "(fin de promotion), relancer avec --force-expire."
         )
+    return False
 
 
 def ensure_last_seen_column(conn: sqlite3.Connection) -> None:
@@ -108,13 +123,15 @@ def ensure_last_seen_column(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def expire_missing(conn: sqlite3.Connection, found_ids: list[int], previously_active: int) -> list[tuple]:
+def expire_missing(
+    conn: sqlite3.Connection, found_ids: list[int], previously_active: int, force: bool = False
+) -> list[tuple]:
     """Passe a active=0 les evolutions actives non retrouvees, apres le garde-fou.
 
     Ne touche a rien (et leve ExpirationGuardError) si le garde-fou refuse.
     Retourne les (id, name) expirees.
     """
-    check_expiration_safe(previously_active, len(set(found_ids)))
+    check_expiration_safe(previously_active, len(set(found_ids)), force)
     marks = ",".join("?" * len(set(found_ids)))
     params = list(set(found_ids))
     expired = conn.execute(
@@ -565,6 +582,12 @@ def main() -> None:
         action="store_true",
         help="ne pas chercher les evolutions recompenses d'objectifs (ex: 'Believe'), plus rapide",
     )
+    parser.add_argument(
+        "--force-expire",
+        action="store_true",
+        help="accepte d'expirer plus de la moitie des evolutions actives (fin de promotion reelle) ; "
+        "ne leve pas le refus quand aucune evolution n'est retrouvee",
+    )
     args = parser.parse_args()
 
     conn = sqlite3.connect(args.out)
@@ -580,7 +603,7 @@ def main() -> None:
     if not cards:
         # liste vide : inutile de continuer (decouverte via objectifs, requetes) avant d'echouer
         try:
-            check_expiration_safe(previously_active, 0)
+            check_expiration_safe(previously_active, 0, args.force_expire)
         except ExpirationGuardError as exc:
             conn.close()
             print(f"ERREUR : {exc}", file=sys.stderr)
@@ -610,12 +633,17 @@ def main() -> None:
         current_ids.extend(discover_objective_evolutions(conn, session, known_ids, set(current_ids)))
 
     try:
-        expired = expire_missing(conn, current_ids, previously_active)
+        expired = expire_missing(conn, current_ids, previously_active, args.force_expire)
     except ExpirationGuardError as exc:
         conn.rollback()
         conn.close()
         print(f"ERREUR : {exc}", file=sys.stderr)
         sys.exit(1)
+    if args.force_expire and is_mass_drop(previously_active, len(set(current_ids))):
+        print(
+            f"ATTENTION : garde-fou contourne (--force-expire) : {len(set(current_ids))} evolutions "
+            f"retrouvees pour {previously_active} actives en base, {len(expired)} evolutions expirees."
+        )
     for eid, ename in expired:
         print(f"  (expiree, retiree des rapports : {ename} id={eid})")
 
